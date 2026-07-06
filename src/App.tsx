@@ -11,6 +11,12 @@ import {
 } from 'react'
 import { ChatMessage, type Message } from './ChatMessage'
 import { getSnapshot, metrics, subscribe } from './metrics'
+import {
+  getVisible,
+  resetVisibility,
+  setVisible,
+  subscribeVisible,
+} from './visibilityStore'
 import './App.css'
 
 const ROW_GAP = 8 // px of margin below each row, kept in sync with .row CSS
@@ -78,13 +84,23 @@ function upperBound(offsets: number[], x: number): number {
  */
 const Row = memo(function Row({
   message,
-  visible,
   strategy,
 }: {
   message: Message
-  visible: boolean
   strategy: Strategy
 }) {
+  // Each row subscribes only to its own visibility, so scrolling re-renders
+  // just the rows that cross the viewport boundary — not the whole list.
+  const subscribe = useMemo(
+    () => (cb: () => void) => subscribeVisible(message.id, cb),
+    [message.id],
+  )
+  const getSnapshot = useMemo(
+    () => () => getVisible(message.id),
+    [message.id],
+  )
+  const visible = useSyncExternalStore(subscribe, getSnapshot)
+
   const effectsActive = strategy !== 'activity' || visible
 
   let badgeText: string
@@ -203,7 +219,6 @@ export default function App() {
   const messages = useMemo(() => makeMessages(count), [count])
 
   const scrollRef = useRef<HTMLDivElement>(null)
-  const [visibleIds, setVisibleIds] = useState<Set<number>>(() => new Set())
   const [range, setRange] = useState({ start: 0, end: 0 })
 
   // Cumulative vertical offsets for virtualization.
@@ -219,25 +234,19 @@ export default function App() {
 
   // --- Activity strategy: observe rows to drive visible/hidden mode. ---------
   // The observer exists solely to serve <Activity>, so it only runs for that
-  // strategy — keeping the other baselines free of its cost.
+  // strategy — keeping the other baselines free of its cost. It writes into the
+  // per-row visibility store (not App state), so scrolling never re-renders App.
   useLayoutEffect(() => {
-    if (strategy !== 'activity') {
-      setVisibleIds(new Set())
-      return
-    }
+    resetVisibility()
+    if (strategy !== 'activity') return
     const root = scrollRef.current
     if (!root) return
     const observer = new IntersectionObserver(
       (entries) => {
-        setVisibleIds((prev) => {
-          const next = new Set(prev)
-          for (const entry of entries) {
-            const id = Number(entry.target.getAttribute('data-id'))
-            if (entry.isIntersecting) next.add(id)
-            else next.delete(id)
-          }
-          return next
-        })
+        for (const entry of entries) {
+          const id = Number(entry.target.getAttribute('data-id'))
+          setVisible(id, entry.isIntersecting)
+        }
       },
       { root, rootMargin: '150px 0px', threshold: 0 },
     )
@@ -341,19 +350,14 @@ export default function App() {
                     className="vrow"
                     style={{ transform: `translateY(${layout.offsets[index]}px)` }}
                   >
-                    <Row message={message} strategy="virtual" visible />
+                    <Row message={message} strategy="virtual" />
                   </div>
                 )
               })}
             </div>
           ) : (
             messages.map((message) => (
-              <Row
-                key={message.id}
-                message={message}
-                strategy={strategy}
-                visible={visibleIds.has(message.id)}
-              />
+              <Row key={message.id} message={message} strategy={strategy} />
             ))
           )}
         </div>
