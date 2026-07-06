@@ -2,6 +2,7 @@ import {
   Activity,
   memo,
   Profiler,
+  type CSSProperties,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -21,16 +22,24 @@ import './App.css'
 
 const ROW_GAP = 8 // px of margin below each row, kept in sync with .row CSS
 
-type Strategy = 'activity' | 'none' | 'virtual'
+type Strategy = 'activity' | 'activitycv' | 'cv' | 'selfvirtual' | 'none' | 'virtual'
 
 const STRATEGY_LABEL: Record<Strategy, string> = {
   activity: 'Activity',
+  activitycv: 'Activity + CV',
+  cv: 'CV only',
+  selfvirtual: 'Self-virt (CV)',
   none: 'None (naive)',
   virtual: 'Virtualized',
 }
 
 const STRATEGY_BANNER: Record<Strategy, string> = {
   activity: 'Activity: keep off-screen in DOM, hidden',
+  activitycv:
+    'Activity + content-visibility: browser skips off-screen rendering; Activity tears down effects (no IntersectionObserver)',
+  cv: 'content-visibility only: browser skips off-screen rendering, but ALL effects stay live (no Activity)',
+  selfvirtual:
+    'Self-virtualized: each row unmounts its own content when content-visibility marks it skipped (state lost, effects torn down); wrapper stays as a spacer',
   none: 'None: render everything, all mounted',
   virtual: 'Virtualized: unmount off-screen (remove from DOM)',
 }
@@ -101,15 +110,31 @@ const Row = memo(function Row({
   )
   const visible = useSyncExternalStore(subscribe, getSnapshot)
 
-  const effectsActive = strategy !== 'activity' || visible
+  const usesActivity = strategy === 'activity' || strategy === 'activitycv'
+  const drivenByVisibility = usesActivity || strategy === 'selfvirtual'
+  const effectsActive = !drivenByVisibility || visible
 
   let badgeText: string
-  if (strategy === 'activity') badgeText = visible ? '● visible' : '○ off-screen'
+  if (usesActivity) badgeText = visible ? '● visible' : '○ off-screen'
+  else if (strategy === 'selfvirtual')
+    badgeText = visible ? '● rendered' : '▥ blocked'
   else if (strategy === 'virtual') badgeText = '◆ rendered'
+  else if (strategy === 'cv') badgeText = '▤ cv'
   else badgeText = '■ mounted'
 
+  // content-visibility does the rendering skip natively for the CV strategies.
+  const rowStyle: CSSProperties = { height: message.height }
+  if (
+    strategy === 'activitycv' ||
+    strategy === 'cv' ||
+    strategy === 'selfvirtual'
+  ) {
+    rowStyle.contentVisibility = 'auto'
+    rowStyle.containIntrinsicSize = `auto ${message.height}px`
+  }
+
   return (
-    <div className="row" data-id={message.id} style={{ height: message.height }}>
+    <div className="row" data-id={message.id} style={rowStyle}>
       <span
         className={`badge ${effectsActive ? 'on' : 'off'}`}
         title={STRATEGY_BANNER[strategy]}
@@ -117,10 +142,12 @@ const Row = memo(function Row({
         {badgeText}
         <span className="badge-fx">{effectsActive ? 'fx on' : 'fx off'}</span>
       </span>
-      {strategy === 'activity' ? (
+      {usesActivity ? (
         <Activity mode={visible ? 'visible' : 'hidden'}>
           <ChatMessage message={message} />
         </Activity>
+      ) : strategy === 'selfvirtual' ? (
+        visible ? <ChatMessage message={message} /> : null
       ) : (
         <ChatMessage message={message} />
       )}
@@ -232,26 +259,54 @@ export default function App() {
     return { offsets, total: acc }
   }, [messages])
 
-  // --- Activity strategy: observe rows to drive visible/hidden mode. ---------
-  // The observer exists solely to serve <Activity>, so it only runs for that
-  // strategy — keeping the other baselines free of its cost. It writes into the
-  // per-row visibility store (not App state), so scrolling never re-renders App.
+  // --- Activity strategies: drive each row's visible/hidden mode. ------------
+  // 'activity' uses an IntersectionObserver; 'activitycv' instead reuses the
+  // browser's content-visibility state via contentvisibilityautostatechange —
+  // no observer at all. Both write to the per-row store, so App never
+  // re-renders on scroll.
   useLayoutEffect(() => {
     resetVisibility()
-    if (strategy !== 'activity') return
     const root = scrollRef.current
     if (!root) return
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          const id = Number(entry.target.getAttribute('data-id'))
-          setVisible(id, entry.isIntersecting)
-        }
-      },
-      { root, rootMargin: '150px 0px', threshold: 0 },
-    )
-    root.querySelectorAll('[data-id]').forEach((el) => observer.observe(el))
-    return () => observer.disconnect()
+
+    if (strategy === 'activity') {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            const id = Number(entry.target.getAttribute('data-id'))
+            setVisible(id, entry.isIntersecting)
+          }
+        },
+        { root, rootMargin: '150px 0px', threshold: 0 },
+      )
+      root.querySelectorAll('[data-id]').forEach((el) => observer.observe(el))
+      return () => observer.disconnect()
+    }
+
+    if (strategy === 'activitycv' || strategy === 'selfvirtual') {
+      const els = Array.from(root.querySelectorAll<HTMLElement>('[data-id]'))
+      const onChange = (e: Event) => {
+        const el = e.currentTarget as HTMLElement
+        const id = Number(el.getAttribute('data-id'))
+        setVisible(id, !(e as unknown as { skipped: boolean }).skipped)
+      }
+      // Seed initial state (the event only fires on subsequent changes).
+      const rootRect = root.getBoundingClientRect()
+      const margin = 150
+      for (const el of els) {
+        const id = Number(el.getAttribute('data-id'))
+        const r = el.getBoundingClientRect()
+        setVisible(
+          id,
+          r.bottom > rootRect.top - margin && r.top < rootRect.bottom + margin,
+        )
+        el.addEventListener('contentvisibilityautostatechange', onChange)
+      }
+      return () => {
+        for (const el of els)
+          el.removeEventListener('contentvisibilityautostatechange', onChange)
+      }
+    }
   }, [messages, strategy])
 
   // --- Virtual strategy: window the list based on scroll position. -----------
@@ -299,7 +354,8 @@ export default function App() {
         </h1>
         <div className="controls-row">
           <div className="seg strategy">
-            {(['activity', 'none', 'virtual'] as const).map((s) => (
+            {(['activity', 'activitycv', 'cv', 'selfvirtual', 'none', 'virtual'] as const).map(
+              (s) => (
               <button
                 key={s}
                 className={s === strategy ? 'active' : ''}
