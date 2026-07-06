@@ -30,8 +30,12 @@ code {
   background: linear-gradient(90deg, #4338ca, #6d28d9);
 }
 
-.banner.mode-plain {
+.banner.mode-none {
   background: linear-gradient(90deg, #7c2d12, #9a3412);
+}
+
+.banner.mode-virtual {
+  background: linear-gradient(90deg, #0f766e, #0d9488);
 }
 
 .banner-mode {
@@ -150,6 +154,18 @@ code {
   padding: 0.35rem 0 0.35rem 6.5rem;
   margin-bottom: 0.5rem;
   overflow: hidden;
+}
+
+/* Virtualized rows are absolutely positioned via translateY. */
+.vrow {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.vrow .row {
+  margin-bottom: 0;
 }
 
 .badge {

@@ -2,6 +2,7 @@ import {
   Activity,
   memo,
   Profiler,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -11,6 +12,22 @@ import {
 import { ChatMessage, type Message } from './ChatMessage'
 import { getSnapshot, metrics, subscribe } from './metrics'
 import './App.css'
+
+const ROW_GAP = 8 // px of margin below each row, kept in sync with .row CSS
+
+type Strategy = 'activity' | 'none' | 'virtual'
+
+const STRATEGY_LABEL: Record<Strategy, string> = {
+  activity: 'Activity',
+  none: 'None (naive)',
+  virtual: 'Virtualized',
+}
+
+const STRATEGY_BANNER: Record<Strategy, string> = {
+  activity: 'Activity: keep off-screen in DOM, hidden',
+  none: 'None: render everything, all mounted',
+  virtual: 'Virtualized: unmount off-screen (remove from DOM)',
+}
 
 const SAMPLE = [
   'Sure — here is how you can set that up step by step.',
@@ -40,37 +57,51 @@ function makeMessages(count: number): Message[] {
 
 const COUNT_OPTIONS = [100, 300, 800, 10000] as const
 
+/** First index whose offset is strictly greater than `x` (binary search). */
+function upperBound(offsets: number[], x: number): number {
+  let lo = 0
+  let hi = offsets.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (offsets[mid] <= x) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
 /**
- * One list row. The observed wrapper always stays in the DOM (reserving its
- * height) so IntersectionObserver keeps working even when the inner content is
- * hidden by <Activity>. The visibility badge lives outside <Activity> so it is
- * always shown.
+ * One list row. Its content strategy:
+ *  - activity: wrapped in <Activity>, hidden when off-screen (state kept).
+ *  - none:     rendered directly, always mounted.
+ *  - virtual:  rendered directly, but the row only exists in the DOM while it
+ *              is inside the virtual window (off-screen rows are unmounted).
  */
 const Row = memo(function Row({
   message,
   visible,
-  useActivity,
+  strategy,
 }: {
   message: Message
   visible: boolean
-  useActivity: boolean
+  strategy: Strategy
 }) {
-  const effectsActive = !useActivity || visible
+  const effectsActive = strategy !== 'activity' || visible
+
+  let badgeText: string
+  if (strategy === 'activity') badgeText = visible ? '● visible' : '○ off-screen'
+  else if (strategy === 'virtual') badgeText = '◆ rendered'
+  else badgeText = '■ mounted'
 
   return (
     <div className="row" data-id={message.id} style={{ height: message.height }}>
       <span
-        className={`badge ${visible ? 'on' : 'off'}`}
-        title={
-          effectsActive
-            ? 'In viewport / effects running'
-            : 'Off-screen / hidden by <Activity>, effects torn down, state kept'
-        }
+        className={`badge ${effectsActive ? 'on' : 'off'}`}
+        title={STRATEGY_BANNER[strategy]}
       >
-        {visible ? '● visible' : '○ off-screen'}
+        {badgeText}
         <span className="badge-fx">{effectsActive ? 'fx on' : 'fx off'}</span>
       </span>
-      {useActivity ? (
+      {strategy === 'activity' ? (
         <Activity mode={visible ? 'visible' : 'hidden'}>
           <ChatMessage message={message} />
         </Activity>
@@ -81,20 +112,28 @@ const Row = memo(function Row({
   )
 })
 
-function Banner({ useActivity }: { useActivity: boolean }) {
+function Banner({ strategy }: { strategy: Strategy }) {
   const m = useSyncExternalStore(subscribe, getSnapshot)
   const avg = m.commitCount ? m.totalCommitMs / m.commitCount : 0
 
   return (
-    <div className={`banner ${useActivity ? 'mode-activity' : 'mode-plain'}`}>
-      <div className="banner-mode">
-        {useActivity ? 'Activity: ON' : 'Activity: OFF'}
-      </div>
+    <div className={`banner mode-${strategy}`}>
+      <div className="banner-mode">{STRATEGY_LABEL[strategy]}</div>
       <Stat label="FPS" value={m.fps} good={m.fps >= 50} bad={m.fps < 30} />
       <Stat
         label="Heap"
         value={m.heapMB ? `${m.heapMB}MB` : 'n/a'}
-        hint="used JS heap size (Chromium only)"
+        hint="used JS heap size (performance.memory, coarse/quantized)"
+      />
+      <Stat
+        label="UA memory"
+        value={m.uaMemoryMB ? `${m.uaMemoryMB}MB` : '…'}
+        hint="measureUserAgentSpecificMemory() — precise, sampled every ~5s (needs cross-origin isolation)"
+      />
+      <Stat
+        label="DOM rows"
+        value={m.domRows}
+        hint="row elements currently present in the DOM"
       />
       <Stat
         label="Active effects"
@@ -118,8 +157,16 @@ function Banner({ useActivity }: { useActivity: boolean }) {
         bad={m.worstFrameMs > 100}
         hint="LoAF: longest single animation frame"
       />
-      <Stat label="Mounts" value={m.totalMounts} />
-      <Stat label="Unmounts" value={m.totalUnmounts} />
+      <Stat
+        label="FX setup"
+        value={m.totalMounts}
+        hint="effect setups (Activity re-runs these on show; component stays mounted)"
+      />
+      <Stat
+        label="FX teardown"
+        value={m.totalUnmounts}
+        hint="effect cleanups (Activity runs these on hide WITHOUT unmounting; state is kept)"
+      />
       <Stat label="Commits" value={m.commitCount} />
       <Stat label="Last commit" value={`${m.lastCommitMs.toFixed(1)}ms`} />
       <Stat label="Avg commit" value={`${avg.toFixed(1)}ms`} />
@@ -152,15 +199,32 @@ function Stat({
 
 export default function App() {
   const [count, setCount] = useState<number>(300)
-  const [useActivity, setUseActivity] = useState(true)
+  const [strategy, setStrategy] = useState<Strategy>('activity')
   const messages = useMemo(() => makeMessages(count), [count])
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const [visibleIds, setVisibleIds] = useState<Set<number>>(() => new Set())
+  const [range, setRange] = useState({ start: 0, end: 0 })
 
-  // Observe every row wrapper. Wrappers are always mounted (they reserve
-  // height), so this works identically whether or not <Activity> is used.
+  // Cumulative vertical offsets for virtualization.
+  const layout = useMemo(() => {
+    const offsets: number[] = []
+    let acc = 0
+    for (const m of messages) {
+      offsets.push(acc)
+      acc += m.height + ROW_GAP
+    }
+    return { offsets, total: acc }
+  }, [messages])
+
+  // --- Activity strategy: observe rows to drive visible/hidden mode. ---------
+  // The observer exists solely to serve <Activity>, so it only runs for that
+  // strategy — keeping the other baselines free of its cost.
   useLayoutEffect(() => {
+    if (strategy !== 'activity') {
+      setVisibleIds(new Set())
+      return
+    }
     const root = scrollRef.current
     if (!root) return
     const observer = new IntersectionObserver(
@@ -179,7 +243,34 @@ export default function App() {
     )
     root.querySelectorAll('[data-id]').forEach((el) => observer.observe(el))
     return () => observer.disconnect()
-  }, [messages])
+  }, [messages, strategy])
+
+  // --- Virtual strategy: window the list based on scroll position. -----------
+  useLayoutEffect(() => {
+    if (strategy !== 'virtual') return
+    const root = scrollRef.current
+    if (!root) return
+    // Scroll events are already frame-aligned by the browser, so compute the
+    // window synchronously — no rAF (which pauses on backgrounded tabs).
+    const update = () => {
+      const top = root.scrollTop
+      const bottom = top + root.clientHeight
+      const overscan = 6
+      const start = Math.max(0, upperBound(layout.offsets, top) - 1 - overscan)
+      const end = Math.min(messages.length, upperBound(layout.offsets, bottom) + overscan)
+      setRange({ start, end })
+    }
+    update()
+    root.addEventListener('scroll', update, { passive: true })
+    return () => root.removeEventListener('scroll', update)
+  }, [strategy, layout, messages.length])
+
+  // Report how many rows are actually in the DOM for the current strategy.
+  const domRows =
+    strategy === 'virtual' ? Math.max(0, range.end - range.start) : messages.length
+  useEffect(() => {
+    metrics.setDomRows(domRows)
+  }, [domRows])
 
   const onProfilerRender = (
     _id: string,
@@ -191,22 +282,24 @@ export default function App() {
 
   return (
     <div className="app">
-      <Banner useActivity={useActivity} />
+      <Banner strategy={strategy} />
 
       <div className="controls">
         <h1>
-          Chat log &amp; <code>&lt;Activity&gt;</code> perf harness
+          Chat log &amp; <code>&lt;Activity&gt;</code> vs virtualization harness
         </h1>
         <div className="controls-row">
-          <label className="toggle">
-            <input
-              type="checkbox"
-              checked={useActivity}
-              onChange={(e) => setUseActivity(e.target.checked)}
-            />
-            Wrap off-screen messages in{' '}
-            <code>&lt;Activity mode="hidden"&gt;</code>
-          </label>
+          <div className="seg strategy">
+            {(['activity', 'none', 'virtual'] as const).map((s) => (
+              <button
+                key={s}
+                className={s === strategy ? 'active' : ''}
+                onClick={() => setStrategy(s)}
+              >
+                {STRATEGY_LABEL[s]}
+              </button>
+            ))}
+          </div>
 
           <div className="seg">
             {COUNT_OPTIONS.map((c) => (
@@ -225,24 +318,44 @@ export default function App() {
           </button>
         </div>
         <p className="hint">
-          Scroll the log. The badge shows each message's viewport visibility and
-          whether its effects are live. With Activity on, off-screen messages
-          keep their state but their effects are torn down — watch{' '}
-          <strong>active effects</strong>, <strong>ticks/sec</strong> and{' '}
-          <strong>FPS</strong> change when you toggle it.
+          Compare three strategies for a long chat log.{' '}
+          <strong>Activity</strong> keeps every row in the DOM but hides
+          off-screen ones (state kept, effects torn down).{' '}
+          <strong>None</strong> renders and mounts everything.{' '}
+          <strong>Virtualized</strong> unmounts off-screen rows entirely —
+          watch <strong>DOM rows</strong> collapse, at the cost of losing
+          off-screen state. The <code>IntersectionObserver</code> only runs for
+          the Activity strategy.
         </p>
       </div>
 
       <Profiler id="chat" onRender={onProfilerRender}>
         <div className="log" ref={scrollRef}>
-          {messages.map((message) => (
-            <Row
-              key={message.id}
-              message={message}
-              visible={visibleIds.has(message.id)}
-              useActivity={useActivity}
-            />
-          ))}
+          {strategy === 'virtual' ? (
+            <div style={{ height: layout.total, position: 'relative' }}>
+              {messages.slice(range.start, range.end).map((message, i) => {
+                const index = range.start + i
+                return (
+                  <div
+                    key={message.id}
+                    className="vrow"
+                    style={{ transform: `translateY(${layout.offsets[index]}px)` }}
+                  >
+                    <Row message={message} strategy="virtual" visible />
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            messages.map((message) => (
+              <Row
+                key={message.id}
+                message={message}
+                strategy={strategy}
+                visible={visibleIds.has(message.id)}
+              />
+            ))
+          )}
         </div>
       </Profiler>
     </div>

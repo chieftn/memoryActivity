@@ -7,6 +7,8 @@
 export type Metrics = {
   /** Messages whose effects are currently mounted (live subscriptions). */
   activeEffects: number
+  /** Row elements currently present in the DOM. */
+  domRows: number
   /** Cumulative effect mounts since last reset. */
   totalMounts: number
   /** Cumulative effect cleanups since last reset. */
@@ -25,6 +27,8 @@ export type Metrics = {
   fps: number
   /** Used JS heap in MB (Chromium only; 0 when unavailable). */
   heapMB: number
+  /** Precise agent memory in MB via measureUserAgentSpecificMemory() (0 = n/a). */
+  uaMemoryMB: number
   /** Count of long animation frames (>50ms) observed via the LoAF API. */
   longFrames: number
   /** Duration (ms) of the worst long animation frame seen. */
@@ -36,6 +40,7 @@ export type Metrics = {
 function freshCounters(): Metrics {
   return {
     activeEffects: 0,
+    domRows: 0,
     totalMounts: 0,
     totalUnmounts: 0,
     commitCount: 0,
@@ -45,6 +50,7 @@ function freshCounters(): Metrics {
     ticksPerSec: 0,
     fps: 0,
     heapMB: 0,
+    uaMemoryMB: 0,
     longFrames: 0,
     worstFrameMs: 0,
     blockingMs: 0,
@@ -63,6 +69,32 @@ let ticksAtWindowStart = 0
 // --- Memory (Chromium-only, non-standard performance.memory) ---------------
 type MemoryInfo = { usedJSHeapSize: number }
 const perfMemory = (performance as Performance & { memory?: MemoryInfo }).memory
+
+// --- Precise memory via measureUserAgentSpecificMemory() (needs COOP+COEP) --
+// Sampled on a slow, self-rescheduling timer so it never blocks interaction.
+type MeasureMemory = () => Promise<{ bytes: number }>
+const measureMemory = (
+  performance as Performance & { measureUserAgentSpecificMemory?: MeasureMemory }
+).measureUserAgentSpecificMemory
+
+if (typeof measureMemory === 'function' && crossOriginIsolated) {
+  const sample = async () => {
+    try {
+      const { bytes } = await measureMemory.call(performance)
+      counters.uaMemoryMB = Math.round(bytes / 1048576)
+    } catch {
+      // Measurement can reject (e.g. detached frame); ignore and retry later.
+    }
+  }
+  const schedule = () => {
+    setTimeout(async () => {
+      await sample()
+      schedule()
+    }, 5000)
+  }
+  void sample()
+  schedule()
+}
 
 // --- LoAF: Long Animation Frames API ---------------------------------------
 type LoAFEntry = PerformanceEntry & { blockingDuration: number }
@@ -143,13 +175,20 @@ export const metrics = {
   ticked() {
     counters.intervalTicks++
   },
+  setDomRows(n: number) {
+    counters.domRows = n
+  },
   /** Zero the cumulative counters but keep the live activeEffects gauge. */
   reset() {
     const active = counters.activeEffects
     const heap = counters.heapMB
+    const dom = counters.domRows
+    const uaMem = counters.uaMemoryMB
     counters = freshCounters()
     counters.activeEffects = active
     counters.heapMB = heap
+    counters.domRows = dom
+    counters.uaMemoryMB = uaMem
     ticksAtWindowStart = 0
     snapshot = { ...counters }
   },
