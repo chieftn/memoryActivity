@@ -18,17 +18,44 @@ import {
   setVisible,
   subscribeVisible,
 } from './visibilityStore'
+import {
+  defineChatMessageElement,
+  getHost,
+  getHostVisible,
+  getMountedIds,
+  getVisibleHostIds,
+  observeHostVisibility,
+  resetHosts,
+  subscribeHostVisible,
+  subscribeMounted,
+  subscribeVisibleHosts,
+} from './chatMessageElement'
+import { createPortal } from 'react-dom'
 import './App.css'
 
 const ROW_GAP = 8 // px of margin below each row, kept in sync with .row CSS
 
-type Strategy = 'activity' | 'activitycv' | 'cv' | 'selfvirtual' | 'none' | 'virtual'
+type Strategy =
+  | 'activity'
+  | 'activitycv'
+  | 'cv'
+  | 'selfvirtual'
+  | 'portal'
+  | 'portalunmount'
+  | 'portallayer'
+  | 'portalvirtual'
+  | 'none'
+  | 'virtual'
 
 const STRATEGY_LABEL: Record<Strategy, string> = {
   activity: 'Activity',
   activitycv: 'Activity + CV',
   cv: 'CV only',
   selfvirtual: 'Self-virt (CV)',
+  portal: 'Portal (Activity)',
+  portalunmount: 'Portal (unmount)',
+  portallayer: 'Portal (1 layer)',
+  portalvirtual: 'Portal (virtual)',
   none: 'None (naive)',
   virtual: 'Virtualized',
 }
@@ -40,6 +67,14 @@ const STRATEGY_BANNER: Record<Strategy, string> = {
   cv: 'content-visibility only: browser skips off-screen rendering, but ALL effects stay live (no Activity)',
   selfvirtual:
     'Self-virtualized: each row unmounts its own content when content-visibility marks it skipped (state lost, effects torn down); wrapper stays as a spacer',
+  portal:
+    'Portal (Activity): <chat-message> web components own visibility; React portals content in and keeps it mounted, using Activity to hide off-screen (state kept)',
+  portalunmount:
+    'Portal (unmount): same web components, but React mounts/unmounts content based on the CSS visibility signal (off-screen content is destroyed, state lost)',
+  portallayer:
+    'Portal (1 layer): imperative shells for structure, but ALL visible content is rendered into ONE shared portal container (positioned) — so React attaches only one event-delegation set instead of one per host',
+  portalvirtual:
+    'Portal (virtual): the shells themselves are virtualized — only the visible window of <chat-message> hosts exists in the DOM (mounted/unmounted on scroll), with React content portaled in. Bounds DOM node count at any list size.',
   none: 'None: render everything, all mounted',
   virtual: 'Virtualized: unmount off-screen (remove from DOM)',
 }
@@ -55,22 +90,33 @@ const SAMPLE = [
   'That warning is safe to ignore in development but should be fixed before prod.',
 ]
 
+const FILLER = [
+  'Here is a bit more detail about what is happening and why it matters in practice.',
+  'You can reproduce it locally by starting the dev server and watching the console output.',
+  'The fix keeps component state stable while avoiding an extra allocation on every render.',
+  'We measured the difference across several runs and the improvement was consistent each time.',
+  'This approach scales cleanly as long as the working set of mounted rows stays bounded.',
+  'If you scroll away and come back, notice whether the state and scroll position are retained.',
+  'The trade-off is between memory footprint, listener count, and how much work happens per frame.',
+  'Let me know if you want me to expand on any of these points or add a concrete example.',
+]
+
 function makeMessages(count: number): Message[] {
   const out: Message[] = []
   for (let i = 0; i < count; i++) {
     const base = SAMPLE[i % SAMPLE.length]
-    const text = `${base} ${'Additional context. '.repeat((i % 4) + 1)}`
+    const text = `${base} ${FILLER.join(' ')}`
     out.push({
       id: i,
       role: i % 2 === 0 ? 'assistant' : 'user',
       text,
-      height: 74 + ((i * 37) % 88),
+      height: 190 + ((i * 37) % 80),
     })
   }
   return out
 }
 
-const COUNT_OPTIONS = [100, 300, 800, 10000] as const
+const COUNT_OPTIONS = [100, 300, 800, 10000, 100000] as const
 
 /** First index whose offset is strictly greater than `x` (binary search). */
 function upperBound(offsets: number[], x: number): number {
@@ -155,8 +201,7 @@ const Row = memo(function Row({
   )
 })
 
-function Banner({ strategy }: { strategy: Strategy }) {
-  const m = useSyncExternalStore(subscribe, getSnapshot)
+function Banner({ strategy }: { strategy: Strategy }) {  const m = useSyncExternalStore(subscribe, getSnapshot)
   const avg = m.commitCount ? m.totalCommitMs / m.commitCount : 0
 
   return (
@@ -241,8 +286,8 @@ function Stat({
 }
 
 export default function App() {
-  const [count, setCount] = useState<number>(300)
-  const [strategy, setStrategy] = useState<Strategy>('activity')
+  const [count, setCount] = useState<number>(100000)
+  const [strategy, setStrategy] = useState<Strategy>('portalunmount')
   const messages = useMemo(() => makeMessages(count), [count])
 
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -258,6 +303,23 @@ export default function App() {
     }
     return { offsets, total: acc }
   }, [messages])
+
+  // Gap-less offsets that match the imperatively-appended shells (no ROW_GAP),
+  // used to position children inside the single shared portal layer and to
+  // window the virtualized shells.
+  const portalLayout = useMemo(() => {
+    const offsets: number[] = []
+    let acc = 0
+    for (const m of messages) {
+      offsets.push(acc)
+      acc += m.height
+    }
+    return { offsets, total: acc }
+  }, [messages])
+
+  const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
+  const [windowIds, setWindowIds] = useState<number[]>([])
+  const shellMap = useRef<Map<number, HTMLElement>>(new Map())
 
   // --- Activity strategies: drive each row's visible/hidden mode. ------------
   // 'activity' uses an IntersectionObserver; 'activitycv' instead reuses the
@@ -284,28 +346,29 @@ export default function App() {
     }
 
     if (strategy === 'activitycv' || strategy === 'selfvirtual') {
-      const els = Array.from(root.querySelectorAll<HTMLElement>('[data-id]'))
+      // A SINGLE delegated listener on the container (the event bubbles),
+      // instead of one per row element.
       const onChange = (e: Event) => {
-        const el = e.currentTarget as HTMLElement
-        const id = Number(el.getAttribute('data-id'))
-        setVisible(id, !(e as unknown as { skipped: boolean }).skipped)
+        const el = e.target as HTMLElement | null
+        if (!el || !el.hasAttribute?.('data-id')) return
+        setVisible(
+          Number(el.getAttribute('data-id')),
+          !(e as unknown as { skipped: boolean }).skipped,
+        )
       }
-      // Seed initial state (the event only fires on subsequent changes).
+      root.addEventListener('contentvisibilityautostatechange', onChange)
+      // Seed initial state in one pass (the event only fires on change).
       const rootRect = root.getBoundingClientRect()
       const margin = 150
-      for (const el of els) {
-        const id = Number(el.getAttribute('data-id'))
+      root.querySelectorAll<HTMLElement>('[data-id]').forEach((el) => {
         const r = el.getBoundingClientRect()
         setVisible(
-          id,
+          Number(el.getAttribute('data-id')),
           r.bottom > rootRect.top - margin && r.top < rootRect.bottom + margin,
         )
-        el.addEventListener('contentvisibilityautostatechange', onChange)
-      }
-      return () => {
-        for (const el of els)
-          el.removeEventListener('contentvisibilityautostatechange', onChange)
-      }
+      })
+      return () =>
+        root.removeEventListener('contentvisibilityautostatechange', onChange)
     }
   }, [messages, strategy])
 
@@ -331,10 +394,149 @@ export default function App() {
 
   // Report how many rows are actually in the DOM for the current strategy.
   const domRows =
-    strategy === 'virtual' ? Math.max(0, range.end - range.start) : messages.length
+    strategy === 'virtual'
+      ? Math.max(0, range.end - range.start)
+      : strategy === 'portalvirtual'
+        ? windowIds.length
+        : messages.length
   useEffect(() => {
     metrics.setDomRows(domRows)
   }, [domRows])
+  // --- Portal strategy: imperatively append <chat-message> hosts to the DOM.
+  // This models an outer, non-React owner of the list. React fills the hosts
+  // in via <PortalLayer/>.
+  useLayoutEffect(() => {
+    if (
+      strategy !== 'portal' &&
+      strategy !== 'portalunmount' &&
+      strategy !== 'portallayer'
+    )
+      return
+    defineChatMessageElement()
+    const root = scrollRef.current
+    if (!root) return
+    resetHosts()
+    const frag = document.createDocumentFragment()
+    for (const m of messages) {
+      const el = document.createElement('chat-message')
+      el.setAttribute('data-id', String(m.id))
+      el.setAttribute('data-height', String(m.height))
+      // In the single-layer strategy the shells are EMPTY (content lives in the
+      // overlay), so give them an explicit height — otherwise they collapse to 0
+      // when scrolled on-screen and the scroll position jumps to the top.
+      if (strategy === 'portallayer') {
+        el.style.height = `${m.height}px`
+        // A native, focusable link owned by the web component, so we can test
+        // tab order for content that lives in the shell (DOM order) vs. the
+        // overlay (out of order).
+        el.setAttribute('data-wc-link', '')
+      } else {
+        // portal / portalunmount: the content is portaled INTO the shell, so
+        // when on-screen the shell would size to its (short) content. Floor it
+        // to the reserved height so rows stay a consistent size on and off
+        // screen (no shrink/scroll-shift, ~6 per screen).
+        el.style.minHeight = `${m.height}px`
+      }
+      frag.appendChild(el)
+    }
+    root.appendChild(frag)
+
+    // The single-layer strategy renders all content into one shared container.
+    let overlayEl: HTMLDivElement | null = null
+    if (strategy === 'portallayer') {
+      overlayEl = document.createElement('div')
+      overlayEl.className = 'overlay'
+      root.appendChild(overlayEl)
+      setOverlay(overlayEl)
+    }
+
+    // One delegated listener services every host (the event bubbles) and writes
+    // to the visibility store; the portal layers read from it.
+    const stopObserving = observeHostVisibility(root)
+    return () => {
+      stopObserving()
+      root.querySelectorAll('chat-message').forEach((el) => el.remove())
+      if (overlayEl) {
+        overlayEl.remove()
+        setOverlay(null)
+      }
+      resetHosts()
+    }
+  }, [strategy, messages])
+
+  // --- Portal (virtual): virtualize the shells themselves. Only the visible
+  // window of <chat-message> hosts exists in the DOM at once; React portals
+  // content into them. This bounds DOM node count regardless of list size.
+  useLayoutEffect(() => {
+    if (strategy !== 'portalvirtual') return
+    defineChatMessageElement()
+    const root = scrollRef.current
+    if (!root) return
+    const sizer = document.createElement('div')
+    sizer.style.position = 'relative'
+    sizer.style.height = `${portalLayout.total}px`
+    root.appendChild(sizer)
+    const map = shellMap.current
+    map.clear()
+
+    const overscan = 4
+    let curStart = -1
+    let curEnd = -1
+    const update = () => {
+      const top = root.scrollTop
+      const bottom = top + root.clientHeight
+      const start = Math.max(0, upperBound(portalLayout.offsets, top) - 1 - overscan)
+      const end = Math.min(
+        messages.length,
+        upperBound(portalLayout.offsets, bottom) + overscan,
+      )
+      if (start === curStart && end === curEnd) return
+      curStart = start
+      curEnd = end
+      // Create shells for the new window synchronously so portals have targets.
+      for (let i = start; i < end; i++) {
+        if (!map.has(i)) {
+          const m = messages[i]
+          const el = document.createElement('chat-message')
+          el.setAttribute('data-id', String(i))
+          el.style.position = 'absolute'
+          el.style.left = '0'
+          el.style.right = '0'
+          el.style.top = '0'
+          el.style.transform = `translateY(${portalLayout.offsets[i]}px)`
+          el.style.minHeight = `${m.height}px`
+          sizer.appendChild(el)
+          map.set(i, el)
+        }
+      }
+      const ids: number[] = []
+      for (let i = start; i < end; i++) ids.push(i)
+      setWindowIds(ids)
+    }
+    update()
+    root.addEventListener('scroll', update, { passive: true })
+    return () => {
+      root.removeEventListener('scroll', update)
+      for (const [, el] of map) el.remove()
+      map.clear()
+      sizer.remove()
+      setWindowIds([])
+    }
+  }, [strategy, messages, portalLayout])
+
+  // Remove shells that left the window AFTER React has unmounted their portals
+  // (so we never detach a node React still renders into).
+  useEffect(() => {
+    if (strategy !== 'portalvirtual') return
+    const map = shellMap.current
+    const keep = new Set(windowIds)
+    for (const [id, el] of map) {
+      if (!keep.has(id)) {
+        el.remove()
+        map.delete(id)
+      }
+    }
+  }, [strategy, windowIds])
 
   const onProfilerRender = (
     _id: string,
@@ -343,7 +545,6 @@ export default function App() {
   ) => {
     metrics.committed(actualDuration)
   }
-
   return (
     <div className="app">
       <Banner strategy={strategy} />
@@ -354,7 +555,7 @@ export default function App() {
         </h1>
         <div className="controls-row">
           <div className="seg strategy">
-            {(['activity', 'activitycv', 'cv', 'selfvirtual', 'none', 'virtual'] as const).map(
+            {(['activity', 'activitycv', 'cv', 'selfvirtual', 'portal', 'portalunmount', 'portallayer', 'portalvirtual', 'none', 'virtual'] as const).map(
               (s) => (
               <button
                 key={s}
@@ -383,41 +584,200 @@ export default function App() {
           </button>
         </div>
         <p className="hint">
-          Compare three strategies for a long chat log.{' '}
-          <strong>Activity</strong> keeps every row in the DOM but hides
-          off-screen ones (state kept, effects torn down).{' '}
-          <strong>None</strong> renders and mounts everything.{' '}
-          <strong>Virtualized</strong> unmounts off-screen rows entirely —
-          watch <strong>DOM rows</strong> collapse, at the cost of losing
-          off-screen state. The <code>IntersectionObserver</code> only runs for
-          the Activity strategy.
+          Seven strategies for a long chat log.{' '}
+          <strong>Activity</strong>/<strong>Activity + CV</strong> keep rows in
+          the DOM but hide off-screen ones (state kept, effects torn down).{' '}
+          <strong>CV only</strong> skips off-screen rendering but keeps all
+          effects live. <strong>Self-virt (CV)</strong> unmounts each row's own
+          content when the browser skips it. <strong>Portal (WC)</strong>{' '}
+          appends <code>&lt;chat-message&gt;</code> web components to the DOM
+          imperatively and portals React content only into the on-screen ones.{' '}
+          <strong>None</strong> mounts everything; <strong>Virtualized</strong>{' '}
+          renders only a scroll window.
         </p>
       </div>
 
       <Profiler id="chat" onRender={onProfilerRender}>
-        <div className="log" ref={scrollRef}>
-          {strategy === 'virtual' ? (
-            <div style={{ height: layout.total, position: 'relative' }}>
-              {messages.slice(range.start, range.end).map((message, i) => {
-                const index = range.start + i
-                return (
-                  <div
-                    key={message.id}
-                    className="vrow"
-                    style={{ transform: `translateY(${layout.offsets[index]}px)` }}
-                  >
-                    <Row message={message} strategy="virtual" />
-                  </div>
-                )
-              })}
-            </div>
-          ) : (
-            messages.map((message) => (
-              <Row key={message.id} message={message} strategy={strategy} />
-            ))
-          )}
-        </div>
+        {strategy === 'portal' ||
+        strategy === 'portalunmount' ||
+        strategy === 'portallayer' ||
+        strategy === 'portalvirtual' ? (
+          <div className="log" ref={scrollRef} key="portal" style={{ padding: 0 }} />
+        ) : (
+          <div className="log" ref={scrollRef} key="list">
+            {strategy === 'virtual' ? (
+              <div style={{ height: layout.total, position: 'relative' }}>
+                {messages.slice(range.start, range.end).map((message, i) => {
+                  const index = range.start + i
+                  return (
+                    <div
+                      key={message.id}
+                      className="vrow"
+                      style={{ transform: `translateY(${layout.offsets[index]}px)` }}
+                    >
+                      <Row message={message} strategy="virtual" />
+                    </div>
+                  )
+                })}
+              </div>
+            ) : (
+              messages.map((message) => (
+                <Row key={message.id} message={message} strategy={strategy} />
+              ))
+            )}
+          </div>
+        )}
+        {strategy === 'portal' && <PortalLayer messages={messages} />}
+        {strategy === 'portalunmount' && (
+          <PortalUnmountLayer messages={messages} />
+        )}
+        {strategy === 'portallayer' && overlay && (
+          <PortalSingleLayer
+            messages={messages}
+            offsets={portalLayout.offsets}
+            container={overlay}
+          />
+        )}
+        {strategy === 'portalvirtual' && (
+          <PortalVirtualLayer
+            messages={messages}
+            windowIds={windowIds}
+            shellMap={shellMap}
+          />
+        )}
       </Profiler>
     </div>
+  )
+}
+
+/**
+ * Renders React content into <chat-message> hosts via portals. It portals into
+ * every host that has been on-screen at least once (kept alive so state
+ * survives), and re-renders only when that set grows — not on every scroll.
+ */
+function PortalLayer({ messages }: { messages: Message[] }) {
+  const mountedIds = useSyncExternalStore(subscribeMounted, getMountedIds)
+  return (
+    <>
+      {mountedIds.map((id) => {
+        const host = getHost(id)
+        const message = messages[id]
+        if (!host || !message) return null
+        return createPortal(
+          <PortalMessage id={id} message={message} />,
+          host,
+          String(id),
+        )
+      })}
+    </>
+  )
+}
+
+/**
+ * A portaled message. It reads *its own* host's visibility (owned by the web
+ * component) and drives <Activity> — so off-screen messages keep their state
+ * while their effects are torn down, and only this row re-renders when its
+ * host's visibility flips.
+ */
+function PortalMessage({ id, message }: { id: number; message: Message }) {
+  const subscribe = useMemo(
+    () => (cb: () => void) => subscribeHostVisible(id, cb),
+    [id],
+  )
+  const getSnapshot = useMemo(() => () => getHostVisible(id), [id])
+  const visible = useSyncExternalStore(subscribe, getSnapshot)
+  return (
+    <Activity mode={visible ? 'visible' : 'hidden'}>
+      <ChatMessage message={message} />
+    </Activity>
+  )
+}
+
+/**
+ * Portal-based mount/unmount. React portals content into the hosts the web
+ * component currently reports visible, and removes the portal (unmounting the
+ * content, losing state) when they scroll off. Uses a plain useState + manual
+ * subscription — deliberately NOT useSyncExternalStore.
+ */
+function PortalUnmountLayer({ messages }: { messages: Message[] }) {
+  const [visibleIds, setVisibleIds] = useState<number[]>(getVisibleHostIds)
+  useEffect(() => {
+    setVisibleIds(getVisibleHostIds())
+    return subscribeVisibleHosts(() => setVisibleIds(getVisibleHostIds()))
+  }, [])
+  return (
+    <>
+      {visibleIds.map((id) => {
+        const host = getHost(id)
+        const message = messages[id]
+        if (!host || !message) return null
+        return createPortal(<ChatMessage message={message} />, host, String(id))
+      })}
+    </>
+  )
+}
+
+/**
+ * Single-layer portal: renders ALL visible content into one shared container,
+ * with each item absolutely positioned to line up with its shell. Because it's
+ * one container, React attaches only ONE event-delegation set (~139 listeners
+ * total) instead of one per host.
+ */
+function PortalSingleLayer({
+  messages,
+  offsets,
+  container,
+}: {
+  messages: Message[]
+  offsets: number[]
+  container: HTMLElement
+}) {  const [visibleIds, setVisibleIds] = useState<number[]>(getVisibleHostIds)
+  useEffect(() => {
+    setVisibleIds(getVisibleHostIds())
+    return subscribeVisibleHosts(() => setVisibleIds(getVisibleHostIds()))
+  }, [])
+  return createPortal(
+    <>
+      {visibleIds.map((id) => {
+        const message = messages[id]
+        if (!message) return null
+        return (
+          <div
+            key={id}
+            className="overlay-item"
+            style={{ transform: `translateY(${offsets[id]}px)` }}
+          >
+            <ChatMessage message={message} />
+          </div>
+        )
+      })}
+    </>,
+    container,
+  )
+}
+
+/**
+ * Portal (virtual): portals content into the windowed shells (which are created
+ * and destroyed imperatively on scroll). Only the visible window is ever in the
+ * DOM, so node count stays bounded no matter how large the list is.
+ */
+function PortalVirtualLayer({
+  messages,
+  windowIds,
+  shellMap,
+}: {
+  messages: Message[]
+  windowIds: number[]
+  shellMap: { current: Map<number, HTMLElement> }
+}) {
+  return (
+    <>
+      {windowIds.map((id) => {
+        const host = shellMap.current.get(id)
+        const message = messages[id]
+        if (!host || !message) return null
+        return createPortal(<ChatMessage message={message} />, host, String(id))
+      })}
+    </>
   )
 }

@@ -67,6 +67,14 @@ export const ChatMessage = memo(function ChatMessage({
           </span>
         </div>
         <div className="msg-text">{formatted}</div>
+        <div className="msg-actions">
+          <a className="msg-link" href={`#message-${message.id}`}>
+            permalink #{message.id}
+          </a>
+          <button className="msg-action" type="button">
+            reply
+          </button>
+        </div>
       </div>
     </div>
   )
