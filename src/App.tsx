@@ -286,7 +286,7 @@ function Stat({
 }
 
 export default function App() {
-  const [count, setCount] = useState<number>(100000)
+  const [count, setCount] = useState<number>(10000)
   const [strategy, setStrategy] = useState<Strategy>('portalunmount')
   const messages = useMemo(() => makeMessages(count), [count])
 
