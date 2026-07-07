@@ -320,6 +320,8 @@ export default function App() {
   const [overlay, setOverlay] = useState<HTMLDivElement | null>(null)
   const [windowIds, setWindowIds] = useState<number[]>([])
   const shellMap = useRef<Map<number, HTMLElement>>(new Map())
+  // Pool of React portal wrappers reused by Portal (unmount).
+  const [pool, setPool] = useState<HTMLDivElement[]>([])
 
   // --- Activity strategies: drive each row's visible/hidden mode. ------------
   // 'activity' uses an IntersectionObserver; 'activitycv' instead reuses the
@@ -450,12 +452,28 @@ export default function App() {
       setOverlay(overlayEl)
     }
 
+    // Portal (unmount) uses a POOL of React portal wrappers, created once and
+    // reparented into the visible shells (no per-host portal, listeners paid
+    // once, no create/destroy churn on scroll).
+    const poolWrappers: HTMLDivElement[] = []
+    if (strategy === 'portalunmount') {
+      const K = Math.ceil(root.clientHeight / 190) * 3 + 6
+      for (let k = 0; k < K; k++) {
+        const w = document.createElement('div')
+        w.className = 'pool-wrap'
+        poolWrappers.push(w)
+      }
+      setPool(poolWrappers)
+    }
+
     // One delegated listener services every host (the event bubbles) and writes
     // to the visibility store; the portal layers read from it.
     const stopObserving = observeHostVisibility(root)
     return () => {
       stopObserving()
       root.querySelectorAll('chat-message').forEach((el) => el.remove())
+      poolWrappers.forEach((w) => w.remove())
+      if (poolWrappers.length) setPool([])
       if (overlayEl) {
         overlayEl.remove()
         setOverlay(null)
@@ -629,7 +647,7 @@ export default function App() {
         )}
         {strategy === 'portal' && <PortalLayer messages={messages} />}
         {strategy === 'portalunmount' && (
-          <PortalUnmountLayer messages={messages} />
+          <PortalUnmountLayer messages={messages} pool={pool} />
         )}
         {strategy === 'portallayer' && overlay && (
           <PortalSingleLayer
@@ -699,19 +717,50 @@ function PortalMessage({ id, message }: { id: number; message: Message }) {
  * content, losing state) when they scroll off. Uses a plain useState + manual
  * subscription — deliberately NOT useSyncExternalStore.
  */
-function PortalUnmountLayer({ messages }: { messages: Message[] }) {
+function PortalUnmountLayer({
+  messages,
+  pool,
+}: {
+  messages: Message[]
+  pool: HTMLDivElement[]
+}) {
   const [visibleIds, setVisibleIds] = useState<number[]>(getVisibleHostIds)
   useEffect(() => {
     setVisibleIds(getVisibleHostIds())
     return subscribeVisibleHosts(() => setVisibleIds(getVisibleHostIds()))
   }, [])
+  // Reparent each pooled wrapper into its assigned visible shell (reuse, not
+  // recreate) — wrappers keep their ~139 listeners across moves. Reparenting
+  // detaches the subtree and would blur any focused control, so we capture the
+  // active element first and restore focus after the moves (keyboard nav).
+  useLayoutEffect(() => {
+    const active = document.activeElement as HTMLElement | null
+    const focusedInPool = !!active && pool.some((w) => w.contains(active))
+    for (let k = 0; k < pool.length; k++) {
+      const id = visibleIds[k]
+      const host = id != null ? getHost(id) : null
+      if (host) {
+        if (pool[k].parentElement !== host) host.appendChild(pool[k])
+      } else if (pool[k].parentElement) {
+        pool[k].remove()
+      }
+    }
+    if (
+      focusedInPool &&
+      active &&
+      active.isConnected &&
+      document.activeElement !== active
+    ) {
+      active.focus({ preventScroll: true })
+    }
+  }, [visibleIds, pool])
   return (
     <>
-      {visibleIds.map((id) => {
-        const host = getHost(id)
-        const message = messages[id]
-        if (!host || !message) return null
-        return createPortal(<ChatMessage message={message} />, host, String(id))
+      {pool.map((wrapper, k) => {
+        const id = visibleIds[k]
+        const message = id != null ? messages[id] : null
+        if (!message) return null
+        return createPortal(<ChatMessage message={message} />, wrapper, String(k))
       })}
     </>
   )

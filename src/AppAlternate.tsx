@@ -1,31 +1,21 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import {
-  defineChatMessageElement,
-  getHost,
-  getVisibleHostIds,
-  observeHostVisibility,
-  resetHosts,
-  subscribeVisibleHosts,
-} from './chatMessageElement'
 import './App.css'
 
 /**
- * A stripped-down harness: ONLY the Portal (unmount) strategy at 100k, with no
- * observation tax — no metrics store, no requestAnimationFrame FPS loop, no
- * <Profiler>, no live-tick intervals, no banner. Just imperative
- * <chat-message> shells + content-visibility + React portals into the visible
- * ones. Use this to feel the strategy's true idle cost without the harness's
- * own instrumentation driving frames.
+ * Hybrid: DIRECT DOM shells (every turn present in the DOM — searchable,
+ * addressable, with imperative prose) + a POOL of React `createPortal`
+ * wrappers. The pool wrappers are created once (so their ~139 listeners each
+ * are paid once) and are REPARENTED into the visible shells' .portal-slot as
+ * you scroll. React portals the interactive extras into the pooled wrappers
+ * keyed by slot, so the content reconciles in place.
+ *
+ * Net: all N turns in the DOM (direct-DOM flexibility) while the React content
+ * uses only K reused portal targets (no per-turn portal, no listener churn).
  */
 
-const COUNT = 1000
+const COUNT = 2000
+const MIN_HEIGHT = 300
 
 type Msg = {
   id: number
@@ -58,12 +48,18 @@ function makeMessages(count: number): Msg[] {
   return out
 }
 
-/**
- * The React-portaled part: the interactive / rich extras that fill the slot
- * INSIDE each shell. The surrounding prose (meta + message text) is plain
- * imperative DOM, always present; only these extras are portaled, and only for
- * on-screen shells.
- */
+function upperBound(offsets: number[], x: number): number {
+  let lo = 0
+  let hi = offsets.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (offsets[mid] <= x) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+/** The React-portaled interactive extras (fills a pooled wrapper). */
 function MessageExtras({ message }: { message: Msg }) {
   if (message.role === 'user') {
     return (
@@ -117,36 +113,22 @@ function MessageExtras({ message }: { message: Msg }) {
   )
 }
 
-/** Portals the interactive extras into the .portal-slot of each visible shell. */
-function PortalLayer({ messages }: { messages: Msg[] }) {
-  const [visibleIds, setVisibleIds] = useState<number[]>(getVisibleHostIds)
-  useEffect(() => {
-    setVisibleIds(getVisibleHostIds())
-    return subscribeVisibleHosts(() => setVisibleIds(getVisibleHostIds()))
-  }, [])
-  return (
-    <>
-      {visibleIds.map((id) => {
-        const slot = getHost(id)?.querySelector('.portal-slot')
-        const message = messages[id]
-        if (!slot || !message) return null
-        return createPortal(<MessageExtras message={message} />, slot, String(id))
-      })}
-    </>
-  )
-}
-
-/** Build the always-present imperative DOM for a shell (prose around the slot). */
-function fillShell(el: HTMLElement, m: Msg): void {
-  const body = document.createElement('div')
-  body.className = `msg ${m.role}`
+/** Build a direct-DOM shell: imperative prose (searchable) + an empty slot. */
+function buildShell(m: Msg): HTMLElement {
+  const el = document.createElement('div')
+  el.className = `msg ${m.role} shell`
+  el.dataset.id = String(m.id)
+  el.style.height = `${m.height}px`
+  el.style.overflow = 'hidden'
+  el.style.setProperty('content-visibility', 'auto')
+  el.style.setProperty('contain-intrinsic-size', `auto ${m.height}px`)
 
   const avatar = document.createElement('div')
   avatar.className = 'msg-avatar'
   avatar.textContent = m.role === 'user' ? '🧑' : '🤖'
 
-  const inner = document.createElement('div')
-  inner.className = 'msg-body'
+  const body = document.createElement('div')
+  body.className = 'msg-body'
 
   const meta = document.createElement('div')
   meta.className = 'msg-meta'
@@ -165,53 +147,97 @@ function fillShell(el: HTMLElement, m: Msg): void {
   const slot = document.createElement('div')
   slot.className = 'portal-slot'
 
-  inner.append(meta, prose, slot)
-  body.append(avatar, inner)
-  el.appendChild(body)
+  body.append(meta, prose, slot)
+  el.append(avatar, body)
+  return el
 }
 
 export default function AppAlternate() {
   const messages = useMemo(() => makeMessages(COUNT), [])
   const scrollRef = useRef<HTMLDivElement>(null)
 
+  const offsets = useMemo(() => {
+    const out: number[] = []
+    let acc = 0
+    for (const m of messages) {
+      out.push(acc)
+      acc += m.height
+    }
+    return out
+  }, [messages])
+
+  const [pool, setPool] = useState<HTMLDivElement[]>([])
+  const [start, setStart] = useState(0)
+
   useLayoutEffect(() => {
-    defineChatMessageElement()
     const root = scrollRef.current
     if (!root) return
-    resetHosts()
+    // Clear any stale shells (e.g. HMR re-run).
+    root.querySelectorAll('.shell').forEach((el) => el.remove())
+
+    // Direct DOM: every turn present as a shell with imperative prose.
+    const shells: HTMLElement[] = []
     const frag = document.createDocumentFragment()
     for (const m of messages) {
-      const el = document.createElement('chat-message')
-      el.setAttribute('data-id', String(m.id))
-      el.setAttribute('data-height', String(m.height))
-      el.style.minHeight = `${m.height}px`
-      fillShell(el, m)
+      const el = buildShell(m)
       frag.appendChild(el)
+      shells.push(el)
     }
     root.appendChild(frag)
-    const stopObserving = observeHostVisibility(root)
-    return () => {
-      stopObserving()
-      root.querySelectorAll('chat-message').forEach((el) => el.remove())
-      resetHosts()
+
+    // Pool of React portal wrappers, created ONCE (listeners paid once).
+    const K = Math.min(
+      messages.length,
+      Math.ceil(root.clientHeight / MIN_HEIGHT) + 6,
+    )
+    const wrappers: HTMLDivElement[] = []
+    for (let k = 0; k < K; k++) {
+      const w = document.createElement('div')
+      w.className = 'pool-wrap'
+      wrappers.push(w)
     }
-  }, [messages])
+    setPool(wrappers)
+
+    const maxStart = Math.max(0, messages.length - K)
+    let curStart = -1
+    const update = () => {
+      const top = root.scrollTop
+      const s = Math.min(maxStart, Math.max(0, upperBound(offsets, top) - 1 - 3))
+      if (s === curStart) return
+      curStart = s
+      // Reparent each pooled wrapper into the slot of its assigned shell.
+      for (let k = 0; k < K; k++) {
+        const shell = shells[s + k]
+        if (!shell) continue
+        const slot = shell.querySelector('.portal-slot')
+        if (slot && wrappers[k].parentElement !== slot) slot.appendChild(wrappers[k])
+      }
+      setStart(s)
+    }
+    update()
+    root.addEventListener('scroll', update, { passive: true })
+    return () => {
+      root.removeEventListener('scroll', update)
+    }
+  }, [messages, offsets])
 
   return (
     <div className="app">
       <div className="controls">
-        <h1>
-          Portal (unmount) @ {COUNT.toLocaleString()} — imperative prose +
-          portaled extras
-        </h1>
+        <h1>Direct DOM + pooled portals @ {COUNT.toLocaleString()}</h1>
         <p className="hint">
-          Every shell renders its meta + message text as plain imperative DOM
-          (always present, searchable). React portals only the interactive{' '}
-          <code>.portal-slot</code> extras into on-screen shells.
+          Every turn is a real DOM shell with imperative prose (searchable). A
+          pool of {pool.length} React <code>createPortal</code> wrappers is
+          created once and reparented into the visible shells' slots on scroll —
+          so listeners are paid once and the React extras recycle.
         </p>
       </div>
       <div className="log" ref={scrollRef} style={{ padding: 0 }} />
-      <PortalLayer messages={messages} />
+      {pool.map((wrapper, k) => {
+        const message = messages[start + k]
+        if (!message) return null
+        return createPortal(<MessageExtras message={message} />, wrapper, String(k))
+      })}
     </div>
   )
 }
