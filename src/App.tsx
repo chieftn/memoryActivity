@@ -35,6 +35,10 @@ import './App.css'
 
 const ROW_GAP = 8 // px of margin below each row, kept in sync with .row CSS
 
+// Focusable elements used by the Portal (flat 1 layer) keyboard bridge.
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 type Strategy =
   | 'activity'
   | 'activitycv'
@@ -43,6 +47,7 @@ type Strategy =
   | 'portal'
   | 'portalunmount'
   | 'portallayer'
+  | 'portalflat'
   | 'portalvirtual'
   | 'none'
   | 'virtual'
@@ -55,6 +60,7 @@ const STRATEGY_LABEL: Record<Strategy, string> = {
   portal: 'Portal (Activity)',
   portalunmount: 'Portal (unmount)',
   portallayer: 'Portal (1 layer)',
+  portalflat: 'Portal (flat 1 layer)',
   portalvirtual: 'Portal (virtual)',
   none: 'None (naive)',
   virtual: 'Virtualized',
@@ -72,7 +78,9 @@ const STRATEGY_BANNER: Record<Strategy, string> = {
   portalunmount:
     'Portal (unmount): same web components, but React mounts/unmounts content based on the CSS visibility signal (off-screen content is destroyed, state lost)',
   portallayer:
-    'Portal (1 layer): imperative shells for structure, but ALL visible content is rendered into ONE shared portal container (positioned) — so React attaches only one event-delegation set instead of one per host',
+    'Portal (1 layer): VIRTUALIZED shells (only the visible window exists in the DOM) as empty spacers, with ALL visible content rendered into ONE shared portal container (positioned) — so DOM nodes stay bounded AND React attaches only one event-delegation set instead of one per host',
+  portalflat:
+    'Portal (flat 1 layer): EVERY <chat-message> shell stays in the DOM (visibility self-reported by the web component via content-visibility), and ALL visible content is portaled into ONE shared container in visual order — one event-delegation set, correct Tab order, and a keyboard bridge that pulls off-screen rows into view so the whole list stays reachable. N shell nodes (shells are NOT virtualized).',
   portalvirtual:
     'Portal (virtual): the shells themselves are virtualized — only the visible window of <chat-message> hosts exists in the DOM (mounted/unmounted on scroll), with React content portaled in. Bounds DOM node count at any list size.',
   none: 'None: render everything, all mounted',
@@ -398,7 +406,7 @@ export default function App() {
   const domRows =
     strategy === 'virtual'
       ? Math.max(0, range.end - range.start)
-      : strategy === 'portalvirtual'
+      : strategy === 'portalvirtual' || strategy === 'portallayer'
         ? windowIds.length
         : messages.length
   useEffect(() => {
@@ -406,12 +414,12 @@ export default function App() {
   }, [domRows])
   // --- Portal strategy: imperatively append <chat-message> hosts to the DOM.
   // This models an outer, non-React owner of the list. React fills the hosts
-  // in via <PortalLayer/>.
+  // in via <PortalLayer/>. (portallayer is virtualized separately below.)
   useLayoutEffect(() => {
     if (
       strategy !== 'portal' &&
       strategy !== 'portalunmount' &&
-      strategy !== 'portallayer'
+      strategy !== 'portalflat'
     )
       return
     defineChatMessageElement()
@@ -423,29 +431,26 @@ export default function App() {
       const el = document.createElement('chat-message')
       el.setAttribute('data-id', String(m.id))
       el.setAttribute('data-height', String(m.height))
-      // In the single-layer strategy the shells are EMPTY (content lives in the
-      // overlay), so give them an explicit height — otherwise they collapse to 0
-      // when scrolled on-screen and the scroll position jumps to the top.
-      if (strategy === 'portallayer') {
+      if (strategy === 'portalflat') {
+        // Empty spacer; ALL content (and all focusables) live in the single
+        // shared overlay, so the shell stays non-focusable. That keeps the
+        // overlay the one ordered set of tab stops (visual order). Explicit
+        // height keeps the row size stable on and off screen.
         el.style.height = `${m.height}px`
-        // A native, focusable link owned by the web component, so we can test
-        // tab order for content that lives in the shell (DOM order) vs. the
-        // overlay (out of order).
-        el.setAttribute('data-wc-link', '')
       } else {
-        // portal / portalunmount: the content is portaled INTO the shell, so
-        // when on-screen the shell would size to its (short) content. Floor it
-        // to the reserved height so rows stay a consistent size on and off
-        // screen (no shrink/scroll-shift, ~6 per screen).
+        // The content is portaled INTO the shell, so when on-screen the shell
+        // would size to its (short) content. Floor it to the reserved height so
+        // rows stay a consistent size on and off screen (no shrink/scroll-shift).
         el.style.minHeight = `${m.height}px`
       }
       frag.appendChild(el)
     }
     root.appendChild(frag)
 
-    // The single-layer strategy renders all content into one shared container.
+    // The flat single-layer strategy renders all visible content into one
+    // shared container that overlays the (non-virtualized) shells.
     let overlayEl: HTMLDivElement | null = null
-    if (strategy === 'portallayer') {
+    if (strategy === 'portalflat') {
       overlayEl = document.createElement('div')
       overlayEl.className = 'overlay'
       root.appendChild(overlayEl)
@@ -482,11 +487,15 @@ export default function App() {
     }
   }, [strategy, messages])
 
-  // --- Portal (virtual): virtualize the shells themselves. Only the visible
-  // window of <chat-message> hosts exists in the DOM at once; React portals
-  // content into them. This bounds DOM node count regardless of list size.
+  // --- Portal (virtual) & Portal (1 layer): virtualize the shells themselves.
+  // Only the visible window of <chat-message> hosts exists in the DOM at once,
+  // so DOM node count stays bounded regardless of list size.
+  //  - portalvirtual portals content INTO each windowed shell.
+  //  - portallayer  keeps the windowed shells as EMPTY spacers/tab-order probes
+  //    and portals ALL visible content into ONE shared overlay (a single React
+  //    event-delegation set instead of one per host).
   useLayoutEffect(() => {
-    if (strategy !== 'portalvirtual') return
+    if (strategy !== 'portalvirtual' && strategy !== 'portallayer') return
     defineChatMessageElement()
     const root = scrollRef.current
     if (!root) return
@@ -494,6 +503,17 @@ export default function App() {
     sizer.style.position = 'relative'
     sizer.style.height = `${portalLayout.total}px`
     root.appendChild(sizer)
+
+    // The single-layer strategy renders all content into one shared container
+    // that overlays the (bounded) windowed shells.
+    let overlayEl: HTMLDivElement | null = null
+    if (strategy === 'portallayer') {
+      overlayEl = document.createElement('div')
+      overlayEl.className = 'overlay'
+      sizer.appendChild(overlayEl)
+      setOverlay(overlayEl)
+    }
+
     const map = shellMap.current
     map.clear()
 
@@ -522,7 +542,15 @@ export default function App() {
           el.style.right = '0'
           el.style.top = '0'
           el.style.transform = `translateY(${portalLayout.offsets[i]}px)`
-          el.style.minHeight = `${m.height}px`
+          if (strategy === 'portallayer') {
+            // Empty spacer; its content lives in the shared overlay. Give it an
+            // explicit height, plus a native focusable link so tab order (DOM
+            // order) can be compared against the overlay content (offset order).
+            el.style.height = `${m.height}px`
+            el.setAttribute('data-wc-link', '')
+          } else {
+            el.style.minHeight = `${m.height}px`
+          }
           sizer.appendChild(el)
           map.set(i, el)
         }
@@ -538,6 +566,10 @@ export default function App() {
       for (const [, el] of map) el.remove()
       map.clear()
       sizer.remove()
+      if (overlayEl) {
+        overlayEl.remove()
+        setOverlay(null)
+      }
       setWindowIds([])
     }
   }, [strategy, messages, portalLayout])
@@ -545,7 +577,7 @@ export default function App() {
   // Remove shells that left the window AFTER React has unmounted their portals
   // (so we never detach a node React still renders into).
   useEffect(() => {
-    if (strategy !== 'portalvirtual') return
+    if (strategy !== 'portalvirtual' && strategy !== 'portallayer') return
     const map = shellMap.current
     const keep = new Set(windowIds)
     for (const [id, el] of map) {
@@ -573,7 +605,7 @@ export default function App() {
         </h1>
         <div className="controls-row">
           <div className="seg strategy">
-            {(['activity', 'activitycv', 'cv', 'selfvirtual', 'portal', 'portalunmount', 'portallayer', 'portalvirtual', 'none', 'virtual'] as const).map(
+            {(['activity', 'activitycv', 'cv', 'selfvirtual', 'portal', 'portalunmount', 'portallayer', 'portalflat', 'portalvirtual', 'none', 'virtual'] as const).map(
               (s) => (
               <button
                 key={s}
@@ -619,6 +651,7 @@ export default function App() {
         {strategy === 'portal' ||
         strategy === 'portalunmount' ||
         strategy === 'portallayer' ||
+        strategy === 'portalflat' ||
         strategy === 'portalvirtual' ? (
           <div className="log" ref={scrollRef} key="portal" style={{ padding: 0 }} />
         ) : (
@@ -651,6 +684,14 @@ export default function App() {
         )}
         {strategy === 'portallayer' && overlay && (
           <PortalSingleLayer
+            messages={messages}
+            offsets={portalLayout.offsets}
+            windowIds={windowIds}
+            container={overlay}
+          />
+        )}
+        {strategy === 'portalflat' && overlay && (
+          <PortalFlatLayer
             messages={messages}
             offsets={portalLayout.offsets}
             container={overlay}
@@ -770,9 +811,54 @@ function PortalUnmountLayer({
  * Single-layer portal: renders ALL visible content into one shared container,
  * with each item absolutely positioned to line up with its shell. Because it's
  * one container, React attaches only ONE event-delegation set (~139 listeners
- * total) instead of one per host.
+ * total) instead of one per host. The visible set is the virtualized scroll
+ * window (the shells themselves are windowed), so it also stays bounded.
  */
 function PortalSingleLayer({
+  messages,
+  offsets,
+  windowIds,
+  container,
+}: {
+  messages: Message[]
+  offsets: number[]
+  windowIds: number[]
+  container: HTMLElement
+}) {
+  return createPortal(
+    <>
+      {windowIds.map((id) => {
+        const message = messages[id]
+        if (!message) return null
+        return (
+          <div
+            key={id}
+            className="overlay-item"
+            style={{ transform: `translateY(${offsets[id]}px)` }}
+          >
+            <ChatMessage message={message} />
+          </div>
+        )
+      })}
+    </>,
+    container,
+  )
+}
+
+/**
+ * Flat single-layer portal: like PortalSingleLayer, but every <chat-message>
+ * shell stays in the DOM and the visible set comes from the web component's own
+ * content-visibility signal (getVisibleHostIds) rather than a virtualized scroll
+ * window. Content is still portaled into ONE shared container, so there is a
+ * single event-delegation set regardless of how many shells exist.
+ *
+ * Navigation: all focusables live in this one overlay and are rendered in
+ * visual (id) order, so Tab order matches visual order for the rendered window.
+ * Off-screen rows aren't rendered, so a keyboard bridge (below) pulls the
+ * adjacent row into view when focus reaches the overlay's edge, keeping the
+ * whole list reachable without a focusable element per shell.
+ */
+function PortalFlatLayer({
   messages,
   offsets,
   container,
@@ -780,11 +866,73 @@ function PortalSingleLayer({
   messages: Message[]
   offsets: number[]
   container: HTMLElement
-}) {  const [visibleIds, setVisibleIds] = useState<number[]>(getVisibleHostIds)
+}) {
+  const [visibleIds, setVisibleIds] = useState<number[]>(getVisibleHostIds)
   useEffect(() => {
     setVisibleIds(getVisibleHostIds())
     return subscribeVisibleHosts(() => setVisibleIds(getVisibleHostIds()))
   }, [])
+
+  // When Tab reaches the first/last focusable of the rendered window, scroll the
+  // adjacent (unrendered) row into view so content-visibility realizes it, then
+  // hand focus to it once React has committed the new overlay item.
+  const pendingFocus = useRef<{ id: number; edge: 'first' | 'last' } | null>(
+    null,
+  )
+  useEffect(() => {
+    const root = container.parentElement
+    if (!root) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return
+      const active = document.activeElement as HTMLElement | null
+      if (!active || !container.contains(active)) return
+      const focusables = Array.from(
+        container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      )
+      if (focusables.length === 0) return
+      const atEnd = active === focusables[focusables.length - 1]
+      const atStart = active === focusables[0]
+      if (!e.shiftKey && atEnd) {
+        const nextId = visibleIds[visibleIds.length - 1] + 1
+        if (nextId < messages.length) {
+          e.preventDefault()
+          pendingFocus.current = { id: nextId, edge: 'first' }
+          getHost(nextId)?.scrollIntoView({ block: 'nearest' })
+        }
+      } else if (e.shiftKey && atStart) {
+        const prevId = visibleIds[0] - 1
+        if (prevId >= 0) {
+          e.preventDefault()
+          pendingFocus.current = { id: prevId, edge: 'last' }
+          getHost(prevId)?.scrollIntoView({ block: 'nearest' })
+        }
+      }
+    }
+    root.addEventListener('keydown', onKeyDown)
+    return () => root.removeEventListener('keydown', onKeyDown)
+  }, [container, visibleIds, messages.length])
+
+  // Once the target row has been realized in the overlay, move focus into it.
+  useLayoutEffect(() => {
+    const pending = pendingFocus.current
+    if (!pending) return
+    const item = container.querySelector<HTMLElement>(
+      `[data-oid="${pending.id}"]`,
+    )
+    if (!item) return // not realized yet; a later commit will satisfy it
+    const focusables = Array.from(
+      item.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+    )
+    if (focusables.length > 0) {
+      const target =
+        pending.edge === 'first'
+          ? focusables[0]
+          : focusables[focusables.length - 1]
+      target.focus({ preventScroll: true })
+    }
+    pendingFocus.current = null
+  }, [visibleIds, container])
+
   return createPortal(
     <>
       {visibleIds.map((id) => {
@@ -793,6 +941,7 @@ function PortalSingleLayer({
         return (
           <div
             key={id}
+            data-oid={id}
             className="overlay-item"
             style={{ transform: `translateY(${offsets[id]}px)` }}
           >
